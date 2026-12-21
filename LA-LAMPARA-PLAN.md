@@ -36,6 +36,8 @@ Leandro reads **NTV** (Nueva Traducción Viviente) and **TLA** (Traducción en L
 can be bundled offline (both copyrighted, 500-verse ceiling). But both can be *served live*:
 - **NTV — confirmed, clean.** Tyndale's own free API `api.nlt.to` serves NTV + NLT, non-commercial,
   ≤500 verses/request, optional free key. → **NTV is the primary live daily-read Spanish pane.**
+  *(2-dic-2026: Tyndale retires `api.nlt.to` on 1-ene-2027. NTV now comes from API.Bible; CLAUDE.md
+  holds the current contract. The `api.nlt.to` mentions below are history.)*
 - **TLA — uncertain.** © Sociedades Bíblicas Unidas 2002/2004; no confirmed free API (YouVersion has no
   public API). Path: request via API.Bible / UBS licensing — **pursue in Phase A, NTV is the fallback
   if it doesn't land.** Don't block the build on TLA.

@@ -917,12 +917,22 @@ function appRender() { LAMP.render(); }
 function appInit() { LAMP.boot(); }
 
 /* ═══ LAMP — the reader. Bilingual parallel (Spanish primary ∥ BSB English), verse-anchored.
-   Offline spine: data/bsb.json + data/rv1909.json (PD bundle). Live: NTV via api.nlt.to (CORS-open),
-   parsed from <verse_export> markup, persisted to a rolling ≤500-verse cache (within license). ═══ */
+   Offline spine: data/bsb.json + data/rv1909.json (PD bundle). Live: NTV via API.Bible (api.nlt.to retires 1-ene-2027),
+   content-type=json walked to {verse: text}, persisted to a rolling ≤500-verse cache (within license). ═══ */
 const LAMP = {
   books: [], byId: {}, text: { bsb: null, rv1909: null }, cur: null,
-  NTV_URL: 'https://api.nlt.to/api/passages',
-  ntvKey() { try { return localStorage.getItem('lampara.ntvKey') || ''; } catch (e) { return ''; } },
+  AB_URL: 'https://rest.api.bible/v1/bibles/',
+  AB_NTV: '826f63861180e056-01',                          // Nueva Traducción Viviente (Tyndale), from api.bible/bibles, 2-dic-2026
+  // USFM book codes in canonical order = books.json `nr` 1..66 (copied from the NTV entry's own `books` list on api.bible)
+  USFM: ('GEN EXO LEV NUM DEU JOS JDG RUT 1SA 2SA 1KI 2KI 1CH 2CH EZR NEH EST JOB PSA PRO ECC SNG ISA JER LAM EZK DAN HOS JOL AMO '
+    + 'OBA JON MIC NAM HAB ZEP HAG ZEC MAL MAT MRK LUK JHN ACT ROM 1CO 2CO GAL EPH PHP COL 1TH 2TH 1TI 2TI TIT PHM HEB JAS 1PE 2PE '
+    + '1JN 2JN 3JN JUD REV').split(' '),
+  usfm(bookId) {                                          // no default: a miss throws, so a wrong book can't fetch a plausible chapter
+    const b = this.byId[bookId], code = b && this.USFM[b.nr - 1];
+    if (this.USFM.length !== 66 || !code) throw new Error('usfm ' + bookId);
+    return code;
+  },
+  ntvKey() { try { return localStorage.getItem('lampara.abKey') || ''; } catch (e) { return ''; } },
 
   async loadJSON(path) { const r = await fetch(path); if (!r.ok) throw new Error(path + ' ' + r.status); return r.json(); },
   async ensureText(src) {                                 // lazy-load + cache a whole PD translation
@@ -941,32 +951,48 @@ const LAMP = {
     c.__order = order;
     try { localStorage.setItem('lampara.ntvCache', JSON.stringify(c)); } catch (e) {}
   },
-  parseNTV(html) {                                        // NTV chapter markup has unclosed <p> → DOM nests verses wrongly.
-    const out = {};                                       // Fix: flat-split the RAW string into per-verse fragments, then DOM-parse EACH alone.
-    const re = /<verse_export[^>]*\bvn="(\d+)"[^>]*>([\s\S]*?)<\/verse_export>/g;
-    let m;
-    while ((m = re.exec(html))) {
-      const vn = m[1];
-      const doc = new DOMParser().parseFromString(m[2], 'text/html');
-      doc.querySelectorAll('.vn, .tn, .a-tn, .subhead, h1,h2,h3,h4,h5,h6').forEach(n => n.remove());   // drop verse-num, footnote bodies (subtree), headings
-      const t = doc.body.textContent.replace(/\s+/g, ' ').trim();
-      if (t) out[vn] = t;
-    }
+  parseAB(content, chapterId) {                           // API.Bible json: only text nodes carrying attrs.verseId are Scripture;
+    const out = {}, pre = chapterId + '.';                // verse-number tags, titles and notes carry none, so they fall away
+    const walk = nodes => (nodes || []).forEach(n => {
+      const vid = n.attrs && n.attrs.verseId;
+      if (n.type === 'text' && vid && vid.indexOf(pre) === 0) {
+        const v = vid.slice(pre.length).split('-')[0];
+        out[v] = ((out[v] || '') + ' ' + n.text).replace(/\s+/g, ' ').trim();
+      }
+      if (n.items) walk(n.items);
+    });
+    walk(content);
+    for (const v in out) if (!out[v]) delete out[v];
     return out;
+  },
+  fumsIds() {                                             // API.Bible's Fair Use reporting (required for web apps): anon device id, per-load session
+    let d = ''; try { d = localStorage.getItem('lampara.fumsDev') || ''; if (!d) { d = crypto.randomUUID(); localStorage.setItem('lampara.fumsDev', d); } } catch (e) { d = 'anon'; }
+    this._fumsSess = this._fumsSess || crypto.randomUUID();
+    return { d, s: this._fumsSess };
+  },
+  reportFums(meta) {
+    const t = meta && meta.fumsToken; if (!t) return;
+    const { d, s } = this.fumsIds();
+    fetch(`https://fums.api.bible/f3?t=${encodeURIComponent(t)}&dId=${d}&sId=${s}`, { mode: 'no-cors', keepalive: true }).catch(() => {});
   },
   async fetchNTV(bookId, ch) {
     const key = this.ntvKey(); if (!key) throw new Error('no-key');
     const cache = this.readNtvCache(), ck = this.ntvCacheKey(bookId, ch);
     if (cache[ck]) return cache[ck];
-    const es = this.byId[bookId].es;
-    const url = `${this.NTV_URL}?ref=${encodeURIComponent(es + ' ' + ch)}&version=NTV&key=${encodeURIComponent(key)}`;
-    const r = await fetch(url); if (!r.ok) throw new Error('ntv ' + r.status);
-    const verses = this.parseNTV(await r.text());
+    const cid = this.usfm(bookId) + '.' + ch;
+    const url = `${this.AB_URL}${this.AB_NTV}/chapters/${cid}?content-type=json&include-notes=false&include-titles=false`;
+    const r = await fetch(url, { headers: { 'api-key': key } });
+    if (!r.ok) throw new Error(r.status === 401 || r.status === 403 ? 'key ' + r.status : 'ntv ' + r.status);
+    const j = await r.json();
+    this.reportFums(j.meta);
+    const verses = this.parseAB(j.data && j.data.content, cid);
     if (!Object.keys(verses).length) throw new Error('ntv-empty');
+    try { if (j.data.copyright) localStorage.setItem('lampara.ntvCopy', j.data.copyright); } catch (e) {}
     cache[ck] = verses; cache.__order = (cache.__order || []).filter(k => k !== ck).concat(ck);
     this.writeNtvCache(cache);
     return verses;
   },
+  ntvCopyright() { try { return localStorage.getItem('lampara.ntvCopy') || ''; } catch (e) { return ''; } },
 
   /* — chapter assembly: Spanish (NTV|RV1909) ∥ BSB — */
   async getChapter(bookId, ch) {
@@ -975,7 +1001,12 @@ const LAMP = {
     let es = {}, esLabel, fellBack = false;
     if (state.spanishSrc === 'ntv') {
       try { es = await this.fetchNTV(bookId, ch); esLabel = 'NTV'; }
-      catch (e) { const rv = await this.ensureText('rv1909'); es = (rv[bookId] && rv[bookId][ch]) || {}; esLabel = 'RV1909'; fellBack = true; }
+      catch (e) {                                         // fellBack carries WHY, so a missing/dead key never reads as a network blip
+        const rv = await this.ensureText('rv1909'); es = (rv[bookId] && rv[bookId][ch]) || {}; esLabel = 'RV1909';
+        fellBack = e.message === 'no-key' ? 'NTV necesita tu clave de API.Bible (toca NTV)'
+          : /^key /.test(e.message) ? 'API.Bible rechazó la clave (' + e.message.slice(4) + ')'
+          : 'NTV no disponible (' + e.message + ')';
+      }
     } else {
       const rv = await this.ensureText('rv1909'); es = (rv[bookId] && rv[bookId][ch]) || {}; esLabel = 'RV1909';
     }
@@ -1003,7 +1034,8 @@ const LAMP = {
           + `<span class="lamp-vtext en${b ? '' : ' miss'}">${b ? esc(b) : '—'}</span>`
           + `</div>`;
       }
-      H += `<div class="lamp-cite">${bk.es} ${ch} · ${esLabel} ∥ Berean Standard Bible${fellBack ? ' · NTV no disponible, mostrando RV1909' : ''}</div>`;
+      H += `<div class="lamp-cite">${bk.es} ${ch} · ${esLabel} ∥ Berean Standard Bible${fellBack ? ' · ' + esc(fellBack) + ', mostrando RV1909' : ''}</div>`
+        + (esLabel === 'NTV' && this.ntvCopyright() ? `<div class="lamp-cite">${esc(this.ntvCopyright())}</div>` : '');
       root.innerHTML = H;
       if (this.flashV != null) {                          // arrived via search → spotlight the verse
         const row = root.querySelector(`.lamp-vrow[data-v="${this.flashV}"]`);
@@ -1061,9 +1093,9 @@ const LAMP = {
   },
   setSpanishSrc(src) {
     if (src === 'ntv' && !this.ntvKey()) {
-      const k = (askPrompt ? askPrompt('Pega tu clave de la API NTV (api.nlt.to) — se guarda solo en este dispositivo:') : prompt('NTV API key:'));
-      if (k && typeof k.then === 'function') { k.then(v => { if (v) { localStorage.setItem('lampara.ntvKey', v.trim()); state.spanishSrc = 'ntv'; save(); this.render(); } }); return; }
-      if (!k) return; localStorage.setItem('lampara.ntvKey', k.trim());
+      const k = (askPrompt ? askPrompt('Pega tu clave de API.Bible (plan Starter, con la NTV añadida) — se guarda solo en este dispositivo:') : prompt('API.Bible key:'));
+      if (k && typeof k.then === 'function') { k.then(v => { if (v) { localStorage.setItem('lampara.abKey', v.trim()); state.spanishSrc = 'ntv'; save(); this.render(); } }); return; }
+      if (!k) return; localStorage.setItem('lampara.abKey', k.trim());
     }
     state.spanishSrc = src; save(); this.render();
   },
