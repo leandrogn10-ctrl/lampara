@@ -905,6 +905,7 @@ function appMigrate(s) {
   s.reading = s.reading || { bookId: 'john', ch: 1 };
   s.spanishSrc = s.spanishSrc || 'rv1909';
   for (const k of ['notes', 'memory', 'plans']) s[k] = s[k] || [];
+  s.duetApp = 1;                                          // this build lays Claude Duet's changes over its own copy (lampara-duet.json)
   s.read = s.read || {};                                  // reading-activity log (YYYY-MM-DD → chapters) — the city's streak.bible bridge reads this
   return s;
 }
@@ -1829,7 +1830,7 @@ function cleanStateForSync() {
 }
 async function gistFetch(method, path, body = null) {
   const res = await fetch(`https://api.github.com${path}`, {
-    method,
+    method, cache: 'no-store',                               // GitHub serves gist GETs for a minute: an old one hides what was just changed
     headers: { 'Authorization': `Bearer ${state.settings.sync.githubPat}`, 'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json' },
     body: body ? JSON.stringify(body) : undefined,
   });
@@ -1850,12 +1851,59 @@ function _mergeHisLayer(local, remote) {
     return { list: [...m.values()], added };
   };
   const notes = union(local.notes, remote.notes, 'id', (x, y) => (x.updated || 0) > (y.updated || 0) ? x : y);
-  const memory = union(local.memory, remote.memory, 'ref', x => x);
-  const plans = union(local.plans, remote.plans, 'id', (x, y) => (x.position || 0) >= (y.position || 0) ? x : y);  // keep the further-along copy
+  const memory = union(local.memory, remote.memory, 'ref', (x, y) => y);                  // the same verse on both sides is nothing new to send
+  const plans = union(local.plans, remote.plans, 'id', (x, y) => (x.position || 0) > (y.position || 0) ? x : y);  // keep the further-along copy
   const read = Object.assign({}, remote.read || {}); let readAdded = 0;
   for (const d in (local.read || {})) { if ((local.read[d] || 0) > (read[d] || 0)) { read[d] = local.read[d]; readAdded++; } }
   return { notes: notes.list, memory: memory.list, plans: plans.list, read, localContributed: notes.added + memory.added + plans.added + readAdded > 0 };
 }
+/* ═══ LAMP-REPLAY · copied from leandro-os telegrafo/src/lampara.js, edit it there ═══
+   Changes Leandro asked Duet for, applied once each and in order. What he wrote since stays as he wrote it. */
+function lampSig(box, r) { return !r ? null : box === 'notes' ? r.kind + '\n' + r.body : box === 'plans' ? r.position : box === 'reading' ? r.bookId + '.' + r.ch : 1; }
+function lampFind(state, box, key) { return (state[box] || []).find(x => x && x[box === 'memory' ? 'ref' : 'id'] === key); }
+function lampOne(state, op) {   // → true (landed, or was already so), false (his version stands), null (a newer kind than this build knows)
+  if (op.in === 'read') {
+    state.read = state.read || {};
+    const n = Math.max(0, (state.read[op.key] || 0) + op.add); if (n) state.read[op.key] = n; else delete state.read[op.key];
+    return true;
+  }
+  if (op.in === 'reading') {
+    const now = lampSig('reading', state.reading), to = lampSig('reading', op.row);
+    if (now !== to && now !== op.was) return false;
+    if (now !== to) state.reading = Object.assign({}, op.row);
+    return true;
+  }
+  if (!['notes', 'memory', 'plans'].includes(op.in)) return null;
+  const cur = lampFind(state, op.in, op.key), want = op.set ? cur && Object.assign({}, cur, op.set) : op.row;
+  if (op.set && !cur) return false;
+  if (lampSig(op.in, want) === lampSig(op.in, cur)) return true;
+  if (lampSig(op.in, cur) !== op.was) { if (cur && cur.updated) cur.updated = Math.max(cur.updated, op.at + 1); return false; }   // his words win the union too
+  const list = state[op.in] = state[op.in] || [], row = want ? JSON.parse(JSON.stringify(want)) : null;
+  if (!row) state[op.in] = list.filter(x => x !== cur);
+  else if (cur) list[list.indexOf(cur)] = row;
+  else if (op.in === 'plans') list.unshift(row); else list.push(row);
+  return true;
+}
+function lampReplay(state, file) {   // → how many changes this copy had not seen
+  if (!state || !file || !Array.isArray(file.ops)) return 0;
+  const seen = {}, old = state.duetSeen || {}, cut = Date.now() - 40 * 86400000; let n = 0;
+  for (const id of Object.keys(old)) if (Math.abs(old[id]) > cut) seen[id] = old[id];
+  for (const op of file.ops) {
+    if (!op || !op.id || seen[op.id]) continue;
+    const r = lampOne(state, op); if (r === null) continue;
+    seen[op.id] = r ? op.at : -op.at; n++;
+  }
+  state.duetSeen = seen;
+  return n;
+}
+/* ═══ /LAMP-REPLAY ═══ */
+/* What he asked Claude Duet to change: a list the server alone writes, beside this file. No reading of it is no change. */
+const DUET_FILENAME = 'lampara-duet.json';
+function duetList(gist) {
+  const f = gist && gist.files && gist.files[DUET_FILENAME]; if (!f || typeof f.content !== 'string') return null;
+  try { return JSON.parse(f.content); } catch (e) { return null; }
+}
+const layerOf = s => JSON.stringify([s.notes, s.memory, s.plans, s.reading, s.spanishSrc, { ...s.settings, sync: 0 }]);
 async function syncPull(force = false) {
   if (!isSyncEnabled()) return;
   try {
@@ -1868,6 +1916,8 @@ async function syncPull(force = false) {
     const remoteState = JSON.parse(content);
     if (!looksLikeMyState(remoteState)) { toast(`gist file ${GIST_FILENAME} doesn't look like this app's state — not adopting it.`, true); setSyncPipState('error'); return; }
     const remoteModified = remoteState.lastModified || 0, localModified = state.lastModified || 0;
+    const was = layerOf(state), duet = duetList(gist);       // Duet's changes land on BOTH copies before the union, or it would bring a removed note back
+    const spot = lampSig('reading', state.reading), fresh = lampReplay(state, duet) + lampReplay(remoteState, duet), moved = lampSig('reading', state.reading) !== spot;
     const merged = _mergeHisLayer(state, remoteState);       // never loses notes/plans/memory/read from either side
     const base = (force || remoteModified > localModified) ? remoteState : state;   // scalar fields (reading, spanishSrc, settings) from the newer side
     const preservedSync = state.settings.sync, preservedClaude = state.settings.claude;
@@ -1876,8 +1926,9 @@ async function syncPull(force = false) {
     state.lastModified = Math.max(localModified, remoteModified);
     state.settings.sync.lastSyncedAt = Date.now();
     suppressSync = true; save({ markModified: false, push: false }); suppressSync = false;
-    renderAll();
-    if (merged.localContributed) scheduleSyncPush();         // gist was missing some of our entries → push the union back so it converges
+    if (moved && LAMP.cur && lampSig('reading', { ...LAMP.cur }) === spot) LAMP.go(state.reading.bookId, state.reading.ch, false);   // Duet set his place, and he is still where he was
+    else if (layerOf(state) !== was) renderAll();                 // nothing new: his place on the page stays put
+    if (merged.localContributed || fresh) scheduleSyncPush();         // gist was missing some of our entries → push the union back so it converges
     setSyncPipState('on');
   } catch (e) { console.error('pull', e); toast('pull failed: ' + e.message, true); setSyncPipState('error'); }
 }
@@ -1885,6 +1936,7 @@ async function syncPush() {
   if (!isSyncEnabled()) return;
   try {
     setSyncPipState('syncing');
+    if (lampReplay(state, duetList(await gistFetch('GET', `/gists/${state.settings.sync.gistId}`)))) renderAll();   // before this copy is saved over the gist's
     const content = JSON.stringify(cleanStateForSync(), null, 2);
     await gistFetch('PATCH', `/gists/${state.settings.sync.gistId}`, { files: { [GIST_FILENAME]: { content } } });
     state.settings.sync.lastSyncedAt = Date.now();
@@ -2173,6 +2225,12 @@ applyTheme(state.settings.theme);
 appInit();
 renderAll();
 if (isSyncEnabled()) { setSyncPipState('on'); syncPull(); }
+// Back from the background: catch up, at most once a minute, and never while he is writing.
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden || !isSyncEnabled() || Date.now() - (state.settings.sync.lastSyncedAt || 0) < 60000) return;
+  if (settingsModal.open || [...document.querySelectorAll('textarea')].some(t => t.value.trim())) return;
+  syncPull();
+});
 
 // Service worker — offline support
 if ('serviceWorker' in navigator) {
