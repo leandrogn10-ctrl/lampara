@@ -983,7 +983,8 @@ const LAMP = {
     const cid = this.usfm(bookId) + '.' + ch;
     const url = `${this.AB_URL}${this.AB_NTV}/chapters/${cid}?content-type=json&include-notes=false&include-titles=false`;
     const r = await fetch(url, { headers: { 'api-key': key } });
-    if (!r.ok) throw new Error(r.status === 401 || r.status === 403 ? 'key ' + r.status : 'ntv ' + r.status);
+    this.keyRejected = r.status === 401 || r.status === 403;   // a refused key must be replaceable: setSpanishSrc asks again
+    if (!r.ok) throw new Error((this.keyRejected ? 'key ' : 'ntv ') + r.status);
     const j = await r.json();
     this.reportFums(j.meta);
     const verses = this.parseAB(j.data && j.data.content, cid);
@@ -1005,7 +1006,7 @@ const LAMP = {
       catch (e) {                                         // fellBack carries WHY, so a missing/dead key never reads as a network blip
         const rv = await this.ensureText('rv1909'); es = (rv[bookId] && rv[bookId][ch]) || {}; esLabel = 'RV1909';
         fellBack = e.message === 'no-key' ? 'NTV necesita tu clave de API.Bible (toca NTV)'
-          : /^key /.test(e.message) ? 'API.Bible rechazó la clave (' + e.message.slice(4) + ')'
+          : /^key /.test(e.message) ? 'API.Bible rechazó la clave (' + e.message.slice(4) + '): revisa que tu app incluya la NTV, o toca NTV para cambiarla'
           : 'NTV no disponible (' + e.message + ')';
       }
     } else {
@@ -1093,10 +1094,13 @@ const LAMP = {
     this.go(bookId, ch);
   },
   setSpanishSrc(src) {
-    if (src === 'ntv' && !this.ntvKey()) {
-      const k = (askPrompt ? askPrompt('Pega tu clave de API.Bible (plan Starter, con la NTV añadida) — se guarda solo en este dispositivo:') : prompt('API.Bible key:'));
-      if (k && typeof k.then === 'function') { k.then(v => { if (v) { localStorage.setItem('lampara.abKey', v.trim()); state.spanishSrc = 'ntv'; save(); this.render(); } }); return; }
-      if (!k) return; localStorage.setItem('lampara.abKey', k.trim());
+    if (src === 'ntv' && (!this.ntvKey() || this.keyRejected)) {
+      askPrompt('Pega tu clave de API.Bible (plan Starter, con la NTV añadida) — se guarda solo en este dispositivo:').then(v => {
+        if (v && v.trim()) localStorage.setItem('lampara.abKey', v.trim());
+        if (!this.ntvKey()) return;                       // cancelled with nothing stored; with a stored key, cancel retries it
+        state.spanishSrc = 'ntv'; save(); this.render();
+      });
+      return;
     }
     state.spanishSrc = src; save(); this.render();
   },
